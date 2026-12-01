@@ -1,189 +1,143 @@
-name: Kotlin and Unity 6 Source Recovery
+name: Recover APK Source
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '*.apk'
-      - '**/*.apk'
+  release:
+    types: [published]
+
   workflow_dispatch:
     inputs:
-      apk_path:
-        description: 'Optional APK path. Leave blank to process every APK on main.'
-        required: false
+      release_tag:
+        description: "Release tag containing your APK (example: v1.0)"
+        required: true
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: kotlin-unity-source-recovery-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   recover:
-    name: Recover Kotlin and Unity projects
-    runs-on: windows-latest
-    timeout-minutes: 240
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
     steps:
-      - name: Checkout main
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 1
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Set up .NET runtimes
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            9.0.x
-            10.0.x
-
-      - name: Install Python analysis library
-        shell: pwsh
+      - name: Select release tag
+        id: release
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          python -m pip install --upgrade pip
-          pip install androguard==4.1.3
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
 
-      - name: Download JADX and APKTool
-        shell: pwsh
+          if [ -z "$TAG" ]; then
+            echo "Release tag is missing."
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Selected release: $TAG"
+
+      - name: Download APK from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tools = Join-Path $env:RUNNER_TEMP 'apk-recovery-tools'
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          mkdir -p apks
 
-          $jadxZip = Join-Path $tools 'jadx.zip'
-          Invoke-WebRequest `
-            'https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip' `
-            -OutFile $jadxZip
-          Expand-Archive -Path $jadxZip -DestinationPath (Join-Path $tools 'jadx') -Force
-          $jadx = Join-Path $tools 'jadx\bin\jadx.bat'
-          if (!(Test-Path $jadx)) { throw 'JADX CLI was not found after extraction.' }
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.apk' \
+            --dir apks
 
-          $apktool = Join-Path $tools 'apktool_2.11.1.jar'
-          Invoke-WebRequest `
-            'https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar' `
-            -OutFile $apktool
+          if ! find apks -type f -iname '*.apk' | grep -q .; then
+            echo "No APK file found in this release."
+            exit 1
+          fi
 
-          "JADX_EXE=$jadx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "APKTOOL_JAR=$apktool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ls -lh apks
 
-      - name: Install ILSpy command-line decompiler
-        shell: pwsh
+      - name: Install APKTool and dependencies
         run: |
-          $ErrorActionPreference = 'Stop'
-          $toolDir = Join-Path $env:RUNNER_TEMP 'ilspy-tools'
-          dotnet tool install --tool-path $toolDir ilspycmd
-          $ilspy = Join-Path $toolDir 'ilspycmd.exe'
-          if (!(Test-Path $ilspy)) { throw 'ILSpyCmd was not installed.' }
-          "ILSPYCMD=$ilspy" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          sudo apt-get update
+          sudo apt-get install -y \
+            apktool \
+            unzip \
+            wget \
+            curl \
+            jq \
+            python3
 
-      - name: Download Cpp2IL Windows build
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tools = Join-Path $env:RUNNER_TEMP 'cpp2il'
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          $archive = Join-Path $env:RUNNER_TEMP 'Cpp2IL-net9-win-x64.zip'
-          Invoke-WebRequest `
-            'https://nightly.link/SamboyCoding/Cpp2IL/workflows/dotnet-core/development/Cpp2IL-net9-win-x64.zip' `
-            -OutFile $archive
-          Expand-Archive -Path $archive -DestinationPath $tools -Force
-          $exe = Get-ChildItem -Path $tools -Filter '*.exe' -Recurse |
-            Where-Object { $_.Name -match '^Cpp2IL' } | Select-Object -First 1
-          if ($exe) {
-            "CPP2IL_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          } else {
-            Write-Warning 'Cpp2IL executable not found in downloaded build.'
-          }
-
-      - name: Download Unity 6 Il2CppDumper CLI
-        shell: pwsh
-        continue-on-error: true
+      - name: Install JADX
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tools = Join-Path $env:RUNNER_TEMP 'il2cppdumper'
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          $headers = @{ 'Accept' = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
-          if ($env:GH_TOKEN) { $headers['Authorization'] = "Bearer $env:GH_TOKEN" }
-          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/AndnixSH/Il2CppDumper/releases/latest' -Headers $headers
-          $asset = $release.assets | Where-Object { $_.name -match '(?i)CLI' -and $_.name -match '(?i)\.zip$' } | Select-Object -First 1
-          if (!$asset) {
-            Write-Warning 'No CLI ZIP asset found for Il2CppDumper; Cpp2IL remains the primary IL2CPP path.'
-          } else {
-            $archive = Join-Path $env:RUNNER_TEMP $asset.name
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-            Expand-Archive -Path $archive -DestinationPath $tools -Force
-            $exe = Get-ChildItem -Path $tools -Filter '*.exe' -Recurse |
-              Where-Object { $_.Name -match '(?i)CLI' -and $_.Name -notmatch '(?i)GUI' } |
-              Select-Object -First 1
-            if (!$exe) {
-              $exe = Get-ChildItem -Path $tools -Filter '*.exe' -Recurse |
-                Where-Object { $_.Name -match 'Il2CppDumper' -and $_.Name -notmatch '(?i)GUI' } |
-                Select-Object -First 1
-            }
-            if ($exe) {
-              "IL2CPPDUMPER_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            } else {
-              Write-Warning 'CLI executable not found in Il2CppDumper archive.'
-            }
-          }
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/skylot/jadx/releases/latest)
 
-      - name: Detect APK files and recover projects
-        shell: pwsh
-        env:
-          APK_PATH: ${{ inputs.apk_path }}
+          JADX_URL=$(echo "$RELEASE_JSON" | jq -r \
+            '.assets[] | select(.name | test("^jadx-[0-9].*\\.zip$")) | .browser_download_url' \
+            | head -n 1)
+
+          if [ -z "$JADX_URL" ]; then
+            echo "Could not find a JADX release ZIP."
+            exit 1
+          fi
+
+          wget -q "$JADX_URL" -O /tmp/jadx.zip
+          sudo mkdir -p /opt/jadx
+          sudo unzip -q /tmp/jadx.zip -d /opt/jadx
+
+          JADX_BIN=$(find /opt/jadx -type f -name jadx | head -n 1)
+
+          if [ -z "$JADX_BIN" ]; then
+            echo "JADX executable not found."
+            exit 1
+          fi
+
+          sudo chmod +x "$JADX_BIN"
+          echo "$(dirname "$JADX_BIN")" >> "$GITHUB_PATH"
+
+      - name: Install ILSpy and .NET
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $argsList = @(
-            'tools/recover_apks.py',
-            '--root', '.',
-            '--output', 'recovered',
-            '--jadx', $env:JADX_EXE,
-            '--apktool', $env:APKTOOL_JAR,
-            '--ilspycmd', $env:ILSPYCMD
-          )
-          if ($env:CPP2IL_EXE) { $argsList += @('--cpp2il', $env:CPP2IL_EXE) }
-          if ($env:IL2CPPDUMPER_EXE) { $argsList += @('--il2cppdumper', $env:IL2CPPDUMPER_EXE) }
-          if ($env:APK_PATH) { $argsList += @('--apk-path', $env:APK_PATH) }
-          python @argsList
-          if ($LASTEXITCODE -ne 0) { throw "Recovery failed with exit code $LASTEXITCODE" }
+          wget -q https://dot.net/v1/dotnet-install.sh \
+            -O /tmp/dotnet-install.sh
 
-      - name: Build recovery ZIP
-        if: always()
-        shell: pwsh
+          bash /tmp/dotnet-install.sh --channel 8.0
+
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+          export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+
+          dotnet tool install --global ilspycmd
+
+      - name: Recover APK source and assets
+        shell: bash
         run: |
-          if (Test-Path 'recovered') {
-            python -c "import pathlib,sys,zipfile; src=pathlib.Path('recovered'); dst=pathlib.Path('recovery-results.zip'); z=zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True); [z.write(p,p.as_posix()) for p in src.rglob('*') if p.is_file()]; z.close()"
-            if (Test-Path 'recovery-results.zip') {
-              Get-FileHash 'recovery-results.zip' -Algorithm SHA256 |
-                Format-List | Out-File 'recovery-results.sha256.txt'
-            }
-          }
+          export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
 
-      - name: Upload recovered projects
-        if: always()
+          python3 tools/recover_apks.py \
+            --input-dir apks \
+            --output-dir recovery-output \
+            --jadx "$(command -v jadx)" \
+            --apktool "$(command -v apktool)" \
+            --ilspy "$(command -v ilspycmd)"
+
+      - name: Upload recovered files
         uses: actions/upload-artifact@v4
         with:
-          name: kotlin-unity6-source-recovery-${{ github.run_number }}
-          path: |
-            recovery-results.zip
-            recovery-results.sha256.txt
-            recovered/batch-summary.json
-          if-no-files-found: warn
-          retention-days: 30
-          compression-level: 0
+          name: apk-source-recovery-${{ steps.release.outputs.tag }}
+          path: recovery-output/
+          if-no-files-found: error
+          retention-days: 14
