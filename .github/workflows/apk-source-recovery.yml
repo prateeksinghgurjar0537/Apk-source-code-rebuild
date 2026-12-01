@@ -1,0 +1,204 @@
+
+name: Recover APK Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag containing your APK (example: v1.0)"
+        required: true
+        type: string
+
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    name: Recover Android APK Source
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      # 1. Download repository files
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Determine which release contains the APK
+      - name: Select release tag
+        id: release
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag provided."
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Using release: $TAG"
+
+      # 3. Download APK from the GitHub Release
+      - name: Download APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          mkdir -p apks
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.apk" \
+            --dir apks
+
+          APK_COUNT=$(find apks -type f -iname "*.apk" | wc -l)
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "::error::No APK files found in release $TAG."
+            exit 1
+          fi
+
+          echo "Found $APK_COUNT APK file(s)."
+          ls -lh apks
+
+      # 4. Install Java for JADX
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 5. Install Python
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 6. Install APKTool and system utilities
+      - name: Install APKTool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            apktool \
+            unzip \
+            curl \
+            wget \
+            jq
+
+          apktool --version
+
+      # 7. Download and install JADX
+      - name: Install JADX
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/skylot/jadx/releases/latest)
+
+          JADX_URL=$(echo "$RELEASE_JSON" | jq -r \
+            '.assets[] | select(.name | test("^jadx-[0-9].*\\.zip$")) | .browser_download_url' \
+            | head -n 1)
+
+          if [ -z "$JADX_URL" ] || [ "$JADX_URL" = "null" ]; then
+            echo "::error::Could not find JADX release ZIP."
+            exit 1
+          fi
+
+          wget -q "$JADX_URL" -O /tmp/jadx.zip
+
+          sudo mkdir -p /opt/jadx
+          sudo unzip -q /tmp/jadx.zip -d /opt/jadx
+
+          JADX_BIN=$(find /opt/jadx -type f \
+            -path "*/bin/jadx" -print -quit)
+
+          if [ -z "$JADX_BIN" ]; then
+            echo "::error::JADX executable not found."
+            exit 1
+          fi
+
+          sudo chmod +x "$JADX_BIN"
+          echo "$(dirname "$JADX_BIN")" >> "$GITHUB_PATH"
+
+          echo "JADX installed."
+
+      # 8. Install .NET for ILSpy
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      # 9. Install ILSpy command-line tool
+      - name: Install ILSpy
+        run: |
+          dotnet tool install --global ilspycmd
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      # 10. Verify recovery tools
+      - name: Verify tools
+        run: |
+          jadx --version
+          apktool --version
+          dotnet --version
+          ilspycmd --version
+
+      # 11. Verify recovery engine exists
+      - name: Verify recovery engine
+        run: |
+          if [ ! -f tools/recover_apks.py ]; then
+            echo "::error::tools/recover_apks.py is missing."
+            exit 1
+          fi
+
+      # 12. Recover source code and resources
+      - name: Recover APK source and assets
+        run: |
+          mkdir -p recovery-output
+
+          python tools/recover_apks.py \
+            --input-dir apks \
+            --output-dir recovery-output \
+            --jadx "$(command -v jadx)" \
+            --apktool "$(command -v apktool)" \
+            --ilspy "$(command -v ilspycmd)"
+
+      # 13. Check recovery output
+      - name: Validate recovery output
+        run: |
+          if [ ! -d recovery-output ]; then
+            echo "::error::Recovery output directory is missing."
+            exit 1
+          fi
+
+          if [ -z "$(find recovery-output -type f -print -quit)" ]; then
+            echo "::error::No recovery files were generated."
+            exit 1
+          fi
+
+          echo "Recovery output generated successfully."
+          du -sh recovery-output
+
+      # 14. Upload recovered project
+      - name: Upload recovered files
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-source-recovery-${{ steps.release.outputs.tag }}
+          path: recovery-output/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
